@@ -38,7 +38,7 @@ type MenuProduct = {id:string;name:string;price:number;cat:string;addon:boolean}
 type Menu = {products:MenuProduct[];preferenceGroups:string[][];version:string;accepting?:boolean};
 type SubmittedOrder = {id:string;token:string;total:number;status:string;reason?:string;fulfillment?:string};
 type OrderInput = {requestId:string;token:string;menuVersion:string;customer:string;phone:string;pickup:string;note:string;fulfillment:'pickup'|'delivery';address:string;lines:Array<{id:string;qty:number;extras:string[];preferences:string[];note:string}>;total:number};
-const statusLabels:Record<string,string>={pending:'等待門市確認',accepted:'門市已接單，請依約取餐',rejected:'門市未能接單',collected:'已完成收款'};
+const statusLabels:Record<string,string>={pending:'訂單已送出，正在傳送門市',accepted:'門市已收到訂單',rejected:'訂單已取消',collected:'已完成收款'};
 function randomToken(bytes:number){return Array.from(crypto.getRandomValues(new Uint8Array(bytes)),value=>value.toString(16).padStart(2,'0')).join('');}
 
 export default function Home() {
@@ -58,6 +58,9 @@ export default function Home() {
   const [orderError,setOrderError]=useState('');
   const [lastOrder,setLastOrder]=useState<SubmittedOrder|null>(null);
   const [pending,setPending]=useState<OrderInput|null>(null);
+  const [adminOpen,setAdminOpen]=useState(false),[adminToken,setAdminToken]=useState('');
+  const [adminMenu,setAdminMenu]=useState<{day:string;products:Array<MenuProduct & {soldOutToday:boolean}>}|null>(null);
+  const [adminError,setAdminError]=useState(''),[adminBusy,setAdminBusy]=useState(false);
   const [preferences,setPreferences]=useState<Record<string,string[]>>({});
   const [lineNotes,setLineNotes]=useState<Record<string,string>>({});
   const [extraChoices,setExtraChoices]=useState<Record<string,string[]>>({});
@@ -69,12 +72,12 @@ export default function Home() {
   });
   const categories:Category[]=['全部',...new Set(products.map(product=>product.category))];
 
-  async function apiRequest(base:string,path:string,body?:unknown,token?:string){
+  async function apiRequest(base:string,path:string,body?:unknown,token?:string,admin?:string){
     const controller=new AbortController();
     const timeout=window.setTimeout(()=>controller.abort(),12000);
     try{
       const response=await fetch(base+path,{method:body===undefined?'GET':'POST',signal:controller.signal,
-        headers:{...(body===undefined?{}:{'Content-Type':'application/json'}),...(token?{'X-Order-Token':token}:{})},
+        headers:{...(body===undefined?{}:{'Content-Type':'application/json'}),...(token?{'X-Order-Token':token}:{}),...(admin?{'X-Admin-Token':admin}:{})},
         ...(body===undefined?{}:{body:JSON.stringify(body)})});
       const result=await response.json();
       if(!response.ok)throw Object.assign(new Error(result.error || '門市服務暫時無法連線'),{status:response.status});
@@ -85,6 +88,33 @@ export default function Home() {
     try{const next=await apiRequest(base,'/menu');setMenu(next);setMenuError(next.accepting===false?'門市目前離線，暫停線上接單；菜單為最近一次 POS 同步內容。':'');return next as Menu;}
     catch(error){setMenuError(error instanceof Error?error.message:'門市服務暫時無法連線');return null;}
   }
+  async function loadAdmin(token=adminToken){
+    if(!apiBase || !token)return;
+    try{setAdminMenu(await apiRequest(apiBase,'/admin/menu',undefined,undefined,token));setAdminError('');}
+    catch(error){const e=error as Error & {status?:number};setAdminError(e.message);if(e.status===401){setAdminToken('');sessionStorage.removeItem('pigsen-admin-session');}}
+  }
+  async function adminLogin(event:FormEvent<HTMLFormElement>){
+    event.preventDefault();setAdminBusy(true);setAdminError('');
+    try{
+      const password=String(new FormData(event.currentTarget).get('password') || '');
+      const result=await apiRequest(apiBase,'/admin/login',{password});
+      sessionStorage.setItem('pigsen-admin-session',result.token);setAdminToken(result.token);await loadAdmin(result.token);
+    }catch(error){setAdminError((error as Error).message);}finally{setAdminBusy(false);}
+  }
+  async function setSoldOut(id:string,soldOut:boolean){
+    if(!adminMenu || adminBusy)return;setAdminBusy(true);setAdminError('');
+    try{await apiRequest(apiBase,'/admin/availability',{id,soldOut,day:adminMenu.day},undefined,adminToken);await loadAdmin();await loadMenu(apiBase);}
+    catch(error){setAdminError((error as Error).message);}finally{setAdminBusy(false);}
+  }
+  async function adminLogout(){
+    try{await apiRequest(apiBase,'/admin/logout',{},undefined,adminToken);}catch{}
+    sessionStorage.removeItem('pigsen-admin-session');setAdminToken('');setAdminMenu(null);
+  }
+  useEffect(()=>{try{setAdminToken(sessionStorage.getItem('pigsen-admin-session') || '');}catch{}},[]);
+  useEffect(()=>{
+    if(!adminOpen || !adminToken || !apiBase)return;
+    void loadAdmin();const timer=window.setInterval(()=>void loadAdmin(),20000);return()=>window.clearInterval(timer);
+  },[adminOpen,adminToken,apiBase]);
   useEffect(()=>{
     let stopped=false;
     let interval:number|undefined;
@@ -224,7 +254,7 @@ export default function Home() {
         <b>週二至週日 10:30–20:00</b>
         <a href="tel:0966165269">電話預訂 0966 165 269</a>
       </div>
-      <div className="order-policy">到店自取・現金付款｜商品滿 NT$500 可外送・貨到付現｜外送範圍由店家確認，送單後請等候接單通知。</div>
+      <div className="order-policy">到店自取・現金付款｜商品滿 NT$500 可外送・貨到付現｜外送範圍與時間由店家聯絡確認。</div>
 
       <header className="shop-header" id="top">
         <a className="header-link" href="#menu">線上選購</a>
@@ -233,6 +263,7 @@ export default function Home() {
           <span><strong>豬鱻生</strong><small>PIG SEN・TAIWANESE FOOD</small></span>
         </a>
         <div className="header-tools">
+          <button type="button" onClick={()=>setAdminOpen(true)}>管理員</button>
           <a href="#store" aria-label="店家資訊">店家</a>
           <button onClick={() => setCartOpen(true)} aria-label="開啟購物車">購物車 <b>{itemCount}</b></button>
         </div>
@@ -339,7 +370,7 @@ export default function Home() {
           <button className="close-button" disabled={sending} onClick={()=>setCheckoutOpen(false)}>×</button>
           {!orderPlaced ? <>
             <span className="section-kicker">CHECKOUT</span><h2>確認取餐訂單</h2>
-            <p>自取到店付現；商品滿 NT$500 可外送、貨到付現。外送範圍需由店家確認，尚未確認前不代表已接單。</p>
+            <p>自取到店付現；商品滿 NT$500 可外送、貨到付現。訂單送達門市後自動出單，外送範圍與時間由店家聯絡確認。</p>
             {pending ? <div className="pending-retry"><p>前筆訂單結果尚未確認，請重試原訂單，避免重複送出。</p><p>{pending.customer} · {pending.pickup.replace('T',' ')} · NT${pending.total}</p><button disabled={sending} onClick={()=>void sendOrder(pending)}>{sending?'正在確認…':'重試原訂單'}</button></div> :
             <form onSubmit={handleCheckout}>
               <label>取餐與付款方式<select value={fulfillment} onChange={event=>setFulfillment(event.target.value as 'pickup'|'delivery')}><option value="pickup">到店自取／現金付款</option><option value="delivery" disabled={subtotal<500}>外送／貨到付現（商品滿 NT$500）</option></select></label>
@@ -358,10 +389,19 @@ export default function Home() {
               <button className="submit-order" type="submit" disabled={sending || !menu || Boolean(menuError) || !cartItems.length}>{sending?'正在送出…':'確認送出訂單'}</button>
             </form>}
             {orderError && <p className="order-error" role="status">{orderError}</p>}
-          </> : <div className="order-success"><span>✓</span><h2>訂單已送出</h2><p>{lastOrder?.id}</p><strong>{statusLabels[lastOrder?.status || 'pending']}</strong><p>{lastOrder?.reason || (lastOrder?.status==='accepted'?(lastOrder.fulfillment==='delivery'?'門市已接單，請依約定安排收餐並備妥現金。':'請依約定時間到店取餐並付現。'):lastOrder?.status==='collected'?'感謝您的訂購。':'請等候門市確認；外送範圍由店家確認。')}</p><p>{lastOrder?.fulfillment==='delivery'?'外送／貨到付現':'到店自取／現金付款'} · 合計 NT${lastOrder?.total}</p><button onClick={()=>void copyOrder()}>複製訂單編號</button><button onClick={()=>{setCheckoutOpen(false);setOrderPlaced(false);}}>繼續點餐</button></div>}
+          </> : <div className="order-success"><span>✓</span><h2>訂單已送出</h2><p>{lastOrder?.id}</p><strong>{statusLabels[lastOrder?.status || 'pending']}</strong><p>{lastOrder?.reason || (lastOrder?.status==='accepted'?(lastOrder.fulfillment==='delivery'?'外送範圍與時間仍由店家聯絡確認，收到餐點時付現。':'請依約定時間到店取餐並付現。'):lastOrder?.status==='collected'?'感謝您的訂購。':'正在傳送至門市 POS，請稍候。')}</p><p>{lastOrder?.fulfillment==='delivery'?'外送／貨到付現':'到店自取／現金付款'} · 合計 NT${lastOrder?.total}</p><button onClick={()=>void copyOrder()}>複製訂單編號</button><button onClick={()=>{setCheckoutOpen(false);setOrderPlaced(false);}}>繼續點餐</button></div>}
         </section>
       </div>}
 
+      {adminOpen && <div className="overlay checkout-overlay" onMouseDown={()=>!adminBusy && setAdminOpen(false)}><section className="checkout-modal website-admin" onMouseDown={e=>e.stopPropagation()}>
+        <button className="close-button" type="button" onClick={()=>setAdminOpen(false)}>×</button>
+        <h2>今日供應管理</h2><p>今日售罄會從網站暫時隱藏，也會同步到 POS；台灣時間隔天 00:00 自動恢復，不會刪除商品或改價。</p>
+        {!adminToken?<form onSubmit={adminLogin}><label>網站管理密碼<input name="password" type="password" minLength={8} maxLength={72} autoComplete="current-password" required /></label><button className="submit-order" disabled={adminBusy || !apiBase}>{adminBusy?'登入中…':'登入管理員'}</button><small>第一次使用請先到 POS「網路訂單 → 接單設定」建立網站管理密碼。</small></form>:<>
+          <div className="admin-toolbar"><strong>{adminMenu?.day || '載入中'}</strong><button type="button" disabled={adminBusy} onClick={()=>void loadAdmin()}>重新整理</button><button type="button" onClick={()=>void adminLogout()}>登出</button></div>
+          {adminMenu?.products.map(product=><div className="availability-row" key={product.id}><div><strong>{product.name}</strong><small>{product.cat} · NT${product.price}</small></div><button type="button" disabled={adminBusy} aria-pressed={product.soldOutToday} onClick={()=>void setSoldOut(product.id,!product.soldOutToday)}>{product.soldOutToday?'恢復供應':'今日售罄'}</button></div>)}
+        </>}
+        {adminError && <p className="order-error" role="status">{adminError}</p>}
+      </section></div>}
       {notice && <div className="toast">✓ {notice}</div>}
       <div className="buy-dock"><span><small>{itemCount ? `${itemCount} 件商品` : "今天想吃什麼？"}</small><strong>{itemCount ? `NT$${subtotal}` : "豬鱻生線上選購"}</strong></span><button onClick={() => itemCount ? setCartOpen(true) : document.getElementById("menu")?.scrollIntoView({ behavior: "smooth" })}>{itemCount ? "查看購物車" : "直接購買"}<b>{itemCount || "→"}</b></button></div>
     </main>
