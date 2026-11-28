@@ -2,7 +2,7 @@
 
 import { FormEvent, useEffect, useMemo, useState } from "react";
 
-type Category = "全部" | "禮盒項目" | "飯類" | "便當類" | "湯類" | "單點類";
+type Category = string;
 type Product = {
   id: string;
   name: string;
@@ -14,7 +14,7 @@ type Product = {
   sold: number;
 };
 
-const products: Product[] = [
+const visualProducts: Product[] = [
   { id: "golden-kimchi", name: "黃金泡菜", price: 99, category: "禮盒項目", image: "/images/golden-kimchi.jpg", description: "微甜微辣、清脆開胃，冷藏即食也適合搭配正餐。", badge: "禮盒熱銷", sold: 356 },
   { id: "golden-king-oyster-mushroom", name: "黃金杏鮑菇", price: 99, category: "禮盒項目", image: "/images/golden-king-oyster-mushroom.jpg", description: "杏鮑菇飽滿彈嫩，醬香濃郁，是開胃與下酒的好搭檔。", badge: "人氣伴手禮", sold: 312 },
   { id: "golden-baby-corn", name: "黃金玉米筍", price: 99, category: "禮盒項目", image: "/images/golden-baby-corn.jpg", description: "爽脆玉米筍裹上黃金醬汁，清甜中帶著溫潤蒜香。", sold: 264 },
@@ -34,7 +34,12 @@ const products: Product[] = [
   { id: "braised-tofu", name: "滷豆腐", price: 20, category: "單點類", image: "/images/pig-skin-rice.png", description: "吸飽滷汁的家常豆腐，便當加菜剛剛好。", sold: 182 },
 ];
 
-const categories: Category[] = ["全部", "禮盒項目", "飯類", "便當類", "湯類", "單點類"];
+type MenuProduct = {id:string;name:string;price:number;cat:string;addon:boolean};
+type Menu = {products:MenuProduct[];preferenceGroups:string[][];version:string;accepting?:boolean};
+type SubmittedOrder = {id:string;token:string;total:number;status:string;reason?:string;fulfillment?:string};
+type OrderInput = {requestId:string;token:string;menuVersion:string;customer:string;phone:string;pickup:string;note:string;fulfillment:'pickup'|'delivery';address:string;lines:Array<{id:string;qty:number;extras:string[];preferences:string[];note:string}>;total:number};
+const statusLabels:Record<string,string>={pending:'等待門市確認',accepted:'門市已接單，請依約取餐',rejected:'門市未能接單',collected:'已完成收款'};
+function randomToken(bytes:number){return Array.from(crypto.getRandomValues(new Uint8Array(bytes)),value=>value.toString(16).padStart(2,'0')).join('');}
 
 export default function Home() {
   const [activeCategory, setActiveCategory] = useState<Category>("全部");
@@ -45,10 +50,77 @@ export default function Home() {
   const [checkoutOpen, setCheckoutOpen] = useState(false);
   const [orderPlaced, setOrderPlaced] = useState(false);
   const [notice, setNotice] = useState("");
+  const [fulfillment,setFulfillment]=useState<'pickup'|'delivery'>('pickup');
+  const [apiBase,setApiBase]=useState('');
+  const [menu,setMenu]=useState<Menu|null>(null);
+  const [menuError,setMenuError]=useState('正在載入門市菜單…');
+  const [sending,setSending]=useState(false);
+  const [orderError,setOrderError]=useState('');
+  const [lastOrder,setLastOrder]=useState<SubmittedOrder|null>(null);
+  const [pending,setPending]=useState<OrderInput|null>(null);
+  const [preferences,setPreferences]=useState<Record<string,string[]>>({});
+  const [lineNotes,setLineNotes]=useState<Record<string,string>>({});
+  const [extraChoices,setExtraChoices]=useState<Record<string,string[]>>({});
+  const products:Product[]=(menu?.products || []).filter(product=>product.cat!=='加料／加購').map(product=>{
+    const aliases:Record<string,string>={'爌肉飯':'古早味爌肉飯','排骨飯':'招牌排骨飯'};
+    const visual=visualProducts.find(item=>item.name===(aliases[product.name] || product.name));
+    return {...visual,id:product.id,name:product.name,price:product.price,category:product.cat,
+      image:visual?.image || '/images/brand-logo.jpg',description:visual?.description || '門市現做餐點',sold:visual?.sold || 0};
+  });
+  const categories:Category[]=['全部',...new Set(products.map(product=>product.category))];
+
+  async function apiRequest(base:string,path:string,body?:unknown,token?:string){
+    const controller=new AbortController();
+    const timeout=window.setTimeout(()=>controller.abort(),12000);
+    try{
+      const response=await fetch(base+path,{method:body===undefined?'GET':'POST',signal:controller.signal,
+        headers:{...(body===undefined?{}:{'Content-Type':'application/json'}),...(token?{'X-Order-Token':token}:{})},
+        ...(body===undefined?{}:{body:JSON.stringify(body)})});
+      const result=await response.json();
+      if(!response.ok)throw Object.assign(new Error(result.error || '門市服務暫時無法連線'),{status:response.status});
+      return result;
+    }finally{window.clearTimeout(timeout);}
+  }
+  async function loadMenu(base:string){
+    try{const next=await apiRequest(base,'/menu');setMenu(next);setMenuError(next.accepting===false?'門市目前離線，暫停線上接單；菜單為最近一次 POS 同步內容。':'');return next as Menu;}
+    catch(error){setMenuError(error instanceof Error?error.message:'門市服務暫時無法連線');return null;}
+  }
+  useEffect(()=>{
+    let stopped=false;
+    let interval:number|undefined;
+    fetch('/online-config.json',{cache:'no-store'}).then(response=>response.json()).then(config=>{
+      const base=String(config.apiBase || '').replace(/\/$/,'');
+      if(!base)throw new Error('線上訂餐尚未啟用，請致電店家預訂。');
+      const url=new URL(base,window.location.origin);
+      if(url.protocol!=='https:' && !(url.protocol==='http:' && ['127.0.0.1','localhost'].includes(url.hostname)))throw new Error('訂餐服務網址設定有誤');
+      if(stopped)return;
+      setApiBase(base);void loadMenu(base);
+      interval=window.setInterval(()=>void loadMenu(base),30000);
+    }).catch(error=>setMenuError(error.message));
+    try{
+      const saved=JSON.parse(localStorage.getItem('pigsen-online-receipt') || 'null');
+      const retry=JSON.parse(localStorage.getItem('pigsen-online-pending') || 'null');
+      if(saved)setLastOrder(saved);
+      if(retry)setPending(retry);
+    }catch{setOrderError('無法讀取先前訂單，請致電店家確認。');}
+    return()=>{stopped=true;if(interval)window.clearInterval(interval);};
+  },[]);
+  useEffect(()=>{
+    if(!lastOrder || !apiBase)return;
+    const check=async()=>{
+      try{
+        const result=await apiRequest(apiBase,'/orders/'+lastOrder.id,undefined,lastOrder.token);
+        setLastOrder(current=>current?{...current,...result}:current);
+      }catch{/* Keep the confirmed submission visible while reconnecting. */}
+    };
+    void check();
+    const interval=window.setInterval(()=>void check(),5000);
+    return()=>window.clearInterval(interval);
+  },[lastOrder?.id,apiBase]);
 
   useEffect(() => {
     const saved = window.localStorage.getItem("pigsen-cart");
-    if (saved) setCart(JSON.parse(saved));
+    if (saved) {try{setCart(JSON.parse(saved));}catch{setCart({});}}
   }, []);
 
   useEffect(() => {
@@ -66,15 +138,15 @@ export default function Home() {
       if (sort === "price-high") return b.price - a.price;
       return b.sold - a.sold;
     });
-  }, [activeCategory, query, sort]);
+  }, [activeCategory, query, sort,menu]);
 
   const cartItems = products.filter((product) => cart[product.id]).map((product) => ({ ...product, quantity: cart[product.id] }));
   const itemCount = cartItems.reduce((sum, item) => sum + item.quantity, 0);
-  const subtotal = cartItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
+  const subtotal = cartItems.reduce((sum, item) => sum + (item.price+(extraChoices[item.id] || []).reduce((value,id)=>value+(menu?.products.find(product=>product.id===id)?.price || 0),0)) * item.quantity, 0);
 
   function updateCart(id: string, delta: number) {
     setCart((current) => {
-      const next = Math.max(0, (current[id] || 0) + delta);
+      const next = Math.min(99,Math.max(0, (current[id] || 0) + delta));
       const updated = { ...current, [id]: next };
       if (!next) delete updated[id];
       return updated;
@@ -92,22 +164,57 @@ export default function Home() {
     window.setTimeout(() => document.getElementById("menu")?.scrollIntoView({ behavior: "smooth" }), 20);
   }
 
-  function handleCheckout(event: FormEvent<HTMLFormElement>) {
+  async function sendOrder(input:OrderInput){
+    if(sending)return;
+    setSending(true);setOrderError('');
+    try{
+      const result=await apiRequest(apiBase,'/orders',input);
+      const receipt={...result,token:input.token,fulfillment:input.fulfillment || 'pickup'};
+      localStorage.setItem('pigsen-online-receipt',JSON.stringify(receipt));
+      localStorage.removeItem('pigsen-online-pending');
+      setLastOrder(receipt);setPending(null);setOrderPlaced(true);setCheckoutOpen(true);
+      setCart({});
+    }catch(error){
+      const problem=error as Error & {status?:number};
+      if(problem.status && problem.status<500){
+        localStorage.removeItem('pigsen-online-pending');setPending(null);
+        if(problem.status===409)await loadMenu(apiBase);
+      }
+      setOrderError(problem.name==='AbortError'?'送單回應逾時，請重試原訂單確認結果。':problem.message || '送單未確認，請重試原訂單。');
+    }finally{setSending(false);}
+  }
+  async function handleCheckout(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
-    const order = {
-      id: `PS${Date.now().toString().slice(-6)}`,
-      customer: form.get("name"), phone: form.get("phone"), pickup: form.get("pickup"), note: form.get("note"),
-      items: cartItems, total: subtotal, createdAt: new Date().toISOString(),
-    };
-    window.localStorage.setItem("pigsen-last-order", JSON.stringify(order));
-    setOrderPlaced(true);
+    if(pending){await sendOrder(pending);return;}
+    if(!menu || !apiBase){setOrderError('門市服務尚未連線，請稍後再試。');return;}
+    if(menu.accepting===false || menuError){setOrderError('門市目前暫停線上接單，請稍後再試或致電店家。');return;}
+    if(fulfillment==='delivery' && subtotal<500){setOrderError('商品滿 NT$500 才可外送，請加購或改選到店自取。');return;}
+    if(Object.keys(cart).some(id=>!menu.products.some(product=>product.id===id))){
+      setOrderError('購物車有餐點已下架，已移除，請重新確認。');
+      setCart(current=>Object.fromEntries(Object.entries(current).filter(([id])=>menu.products.some(product=>product.id===id))));return;
+    }
+    const order:OrderInput={requestId:'web-'+randomToken(16),token:randomToken(24),menuVersion:menu.version,
+      customer:String(form.get('name') || ''),phone:String(form.get('phone') || ''),pickup:String(form.get('pickup') || ''),note:String(form.get('note') || ''),
+      fulfillment,address:fulfillment==='delivery'?String(form.get('address') || ''):'',
+      lines:cartItems.map(item=>({id:item.id,qty:item.quantity,extras:extraChoices[item.id] || [],preferences:preferences[item.id] || [],note:lineNotes[item.id] || ''})),total:subtotal};
+    // Persist the retry identity before transmission so a lost response cannot create a duplicate.
+    try{localStorage.setItem('pigsen-online-pending',JSON.stringify(order));}catch{setOrderError('瀏覽器無法保存送單紀錄，請開啟網站儲存權限後重試。');return;}
+    setPending(order);await sendOrder(order);
   }
 
   async function copyOrder() {
-    const lines = cartItems.map((item) => `${item.name} × ${item.quantity}｜NT$${item.price * item.quantity}`);
-    await navigator.clipboard.writeText(`豬鱻生預訂\n${lines.join("\n")}\n合計 NT$${subtotal}`);
-    setNotice("訂單內容已複製，請致電店家確認");
+    await navigator.clipboard.writeText(`豬鱻生網路訂單 ${lastOrder?.id}\n合計 NT$${lastOrder?.total}\n${statusLabels[lastOrder?.status || 'pending']}`);
+    setNotice("訂單內容已複製");
+  }
+  function togglePreference(id:string,group:string[],value:string){
+    setPreferences(current=>{
+      const values=current[id] || [];
+      if(values.includes(value))return {...current,[id]:values.filter(item=>item!==value)};
+      const exclusive=group[0]!=='其他';
+      const next=exclusive?values.filter(item=>!group.slice(1).includes(item)):values;
+      return {...current,[id]:[...next.filter(item=>!(value==='附菜圃' && item==='不要菜脯') && !(value==='不要菜脯' && item==='附菜圃')),value]};
+    });
   }
 
   return (
@@ -117,6 +224,7 @@ export default function Home() {
         <b>週二至週日 10:30–20:00</b>
         <a href="tel:0966165269">電話預訂 0966 165 269</a>
       </div>
+      <div className="order-policy">到店自取・現金付款｜商品滿 NT$500 可外送・貨到付現｜外送範圍由店家確認，送單後請等候接單通知。</div>
 
       <header className="shop-header" id="top">
         <a className="header-link" href="#menu">線上選購</a>
@@ -146,13 +254,13 @@ export default function Home() {
           <p>從熱騰騰的排骨飯，到冰涼爽脆的黃金小菜，豬鱻生把熟悉的台灣味，認真做好每一份。</p>
           <div className="hero-actions">
             <a href="#menu" className="primary-action">立即選購</a>
-            <button type="button" className="gift-action" onClick={() => chooseCategory("禮盒項目")}>看看禮盒</button>
+            <button type="button" className="gift-action" onClick={() => chooseCategory("獨家嚴選")}>看看禮盒</button>
           </div>
           <div className="hero-proof"><strong>4.3 ★</strong><span>102 則 Google 評論</span><i /><span>內用・外帶・店取</span></div>
         </div>
         <div className="hero-photo">
           <img src="/images/braised-pork-chop-rice.png" alt="豬鱻生招牌排骨飯" />
-          <div className="hero-seal"><span>招牌</span><b>滷排</b><small>NT$70</small></div>
+          <div className="hero-seal"><span>招牌</span><b>滷排</b><small>{products.find(product=>product.name==='排骨飯')?'NT$'+products.find(product=>product.name==='排骨飯')!.price:'門市現做'}</small></div>
         </div>
       </section>
 
@@ -169,11 +277,11 @@ export default function Home() {
             <img src="/images/kong-rou-rice.png" alt="古早味爌肉飯" />
             <span><small>每日熱食</small><strong>慢火滷香<br />大口吃飯</strong><em>選購飯類 →</em></span>
           </button>
-          <button className="story-card" onClick={() => chooseCategory("禮盒項目")}>
+          <button className="story-card" onClick={() => chooseCategory("單點類")}>
             <img src="/images/golden-kimchi.jpg" alt="黃金泡菜" />
             <span><small>冷藏小菜</small><strong>爽脆開胃<br />一罐上桌</strong><em>選購禮盒 →</em></span>
           </button>
-          <button className="story-card" onClick={() => chooseCategory("禮盒項目")}>
+          <button className="story-card" onClick={() => chooseCategory("獨家嚴選")}>
             <img src="/images/pigsen-chili-sauce.png" alt="豬鱻生辣椒醬" />
             <span><small>香辣新品</small><strong>拌飯拌麵<br />香辣夠味</strong><em>選購辣醬 →</em></span>
           </button>
@@ -197,7 +305,7 @@ export default function Home() {
               <div className="product-body">
                 <h3>{product.name}</h3>
                 <p>{product.description}</p>
-                <div className="sold-row"><span>★ 4.{(product.sold % 6) + 3}</span><span>已售 {product.sold}</span></div>
+                {product.sold>0 && <div className="sold-row"><span>★ 4.{(product.sold % 6) + 3}</span><span>已售 {product.sold}</span></div>}
                 <div className="product-bottom"><strong><small>NT$</small>{product.price}</strong><button onClick={() => addToCart(product)} aria-label={`加入 ${product.name}`}>＋ 選購</button></div>
               </div>
             </article>
@@ -206,6 +314,11 @@ export default function Home() {
         </div>
       </section>
 
+      <div className="online-order-status">
+        {menuError && <small role="status">{menuError}</small>}
+        {lastOrder && <button onClick={()=>{setOrderPlaced(true);setCheckoutOpen(true);}}>查看網路訂單 · {statusLabels[lastOrder.status]}</button>}
+        {pending && <button onClick={()=>{setOrderPlaced(false);setCheckoutOpen(true);}}>確認前筆送單結果</button>}
+      </div>
       <section className="store-section" id="store">
         <div className="store-photo"><img src="/source/google-hi-01.jpg" alt="豬鱻生台中大肚店店面" /><span>大肚在地食堂</span></div>
         <div className="store-copy">
@@ -219,9 +332,35 @@ export default function Home() {
 
       <footer><div className="footer-brand"><span className="avatar small"><img src="/images/brand-logo.jpg" alt="" /></span><strong>豬鱻生</strong></div><p>台式飯食・便當・品牌小菜｜0966 165 269</p><small>商品圖包含品牌原始素材與 AI 優化示意；實際內容、價格與供應狀況以店內為準。</small></footer>
 
-      {cartOpen && <div className="overlay" onMouseDown={() => setCartOpen(false)}><aside className="mobile-cart" onMouseDown={(event) => event.stopPropagation()}><button className="close-button" onClick={() => setCartOpen(false)}>×</button><span className="section-kicker">YOUR CART</span><h2>我的購物車</h2><CartContents items={cartItems} subtotal={subtotal} onUpdate={updateCart} onCheckout={() => { setCartOpen(false); setCheckoutOpen(true); }} /></aside></div>}
+      {cartOpen && <div className="overlay" onMouseDown={() => setCartOpen(false)}><aside className="mobile-cart" onMouseDown={(event) => event.stopPropagation()}><button className="close-button" onClick={() => setCartOpen(false)}>×</button><span className="section-kicker">YOUR CART</span><h2>我的購物車</h2><CartContents items={cartItems} subtotal={subtotal} onUpdate={updateCart} onCheckout={() => { setCartOpen(false); setOrderPlaced(false); setCheckoutOpen(true); }} /></aside></div>}
 
-      {checkoutOpen && <div className="overlay checkout-overlay" onMouseDown={() => setCheckoutOpen(false)}><section className="checkout-modal" onMouseDown={(event) => event.stopPropagation()}><button className="close-button" onClick={() => setCheckoutOpen(false)}>×</button>{!orderPlaced ? <><span className="section-kicker">CHECKOUT</span><h2>建立取餐預訂單</h2><p>填寫後會在此裝置保存訂單；請致電店家確認餐點與取餐時間。</p><form onSubmit={handleCheckout}><label>取餐人姓名<input name="name" required placeholder="王小明" /></label><label>聯絡電話<input name="phone" required inputMode="tel" placeholder="09xx xxx xxx" /></label><label>希望取餐時間<input name="pickup" required type="datetime-local" /></label><label>備註<textarea name="note" placeholder="例如：不要辣、餐具兩份" /></label><div className="checkout-total"><span>{itemCount} 件商品</span><strong>合計 NT${subtotal}</strong></div><button className="submit-order" type="submit">建立預訂單</button></form></> : <div className="order-success"><span>✓</span><h2>預訂單已建立</h2><p>為避免漏單，請複製內容後致電 0966 165 269 向店家確認。</p><button onClick={copyOrder}>複製訂單內容</button><a href="tel:0966165269">立即撥打店家</a></div>}</section></div>}
+      {checkoutOpen && <div className="overlay checkout-overlay" onMouseDown={() => !sending && setCheckoutOpen(false)}>
+        <section className="checkout-modal" onMouseDown={event=>event.stopPropagation()}>
+          <button className="close-button" disabled={sending} onClick={()=>setCheckoutOpen(false)}>×</button>
+          {!orderPlaced ? <>
+            <span className="section-kicker">CHECKOUT</span><h2>確認取餐訂單</h2>
+            <p>自取到店付現；商品滿 NT$500 可外送、貨到付現。外送範圍需由店家確認，尚未確認前不代表已接單。</p>
+            {pending ? <div className="pending-retry"><p>前筆訂單結果尚未確認，請重試原訂單，避免重複送出。</p><p>{pending.customer} · {pending.pickup.replace('T',' ')} · NT${pending.total}</p><button disabled={sending} onClick={()=>void sendOrder(pending)}>{sending?'正在確認…':'重試原訂單'}</button></div> :
+            <form onSubmit={handleCheckout}>
+              <label>取餐與付款方式<select value={fulfillment} onChange={event=>setFulfillment(event.target.value as 'pickup'|'delivery')}><option value="pickup">到店自取／現金付款</option><option value="delivery" disabled={subtotal<500}>外送／貨到付現（商品滿 NT$500）</option></select></label>
+              {fulfillment==='delivery' && <label>外送地址<input name="address" maxLength={200} required placeholder="請填寫完整地址、樓層，範圍由店家確認" /></label>}
+              <label>取餐人姓名<input name="name" maxLength={40} required placeholder="王小明" /></label>
+              <label>聯絡電話<input name="phone" maxLength={30} required inputMode="tel" placeholder="09xx xxx xxx" /></label>
+              <label>希望取餐時間<input name="pickup" required type="datetime-local" /></label>
+              {cartItems.map(item=><fieldset className="meal-options" key={item.id}>
+                <legend>{item.name} *{item.quantity}</legend>
+                {['飯類','便當類'].includes(item.category) && menu?.preferenceGroups.map(group=><div className="preference-row" key={group[0]}><small>{group[0]}</small>{group.slice(1).map(value=><button type="button" key={value} aria-pressed={(preferences[item.id] || []).includes(value)} onClick={()=>togglePreference(item.id,group,value)}>{value}</button>)}</div>)}
+                <label>加購<select multiple value={extraChoices[item.id] || []} onChange={event=>setExtraChoices(current=>({...current,[item.id]:Array.from(event.target.selectedOptions,option=>option.value)}))}>{menu?.products.filter(product=>product.addon).map(extra=><option key={extra.id} value={extra.id}>{extra.name} +NT${extra.price}</option>)}</select></label>
+                <label>餐點備註<input maxLength={80} value={lineNotes[item.id] || ''} onChange={event=>setLineNotes(current=>({...current,[item.id]:event.target.value}))} /></label>
+              </fieldset>)}
+              <label>整筆備註<textarea name="note" maxLength={200} placeholder="例如：餐具兩份" /></label>
+              <div className="checkout-total"><span>{itemCount} 件商品</span><strong>合計 NT${subtotal}</strong></div>
+              <button className="submit-order" type="submit" disabled={sending || !menu || Boolean(menuError) || !cartItems.length}>{sending?'正在送出…':'確認送出訂單'}</button>
+            </form>}
+            {orderError && <p className="order-error" role="status">{orderError}</p>}
+          </> : <div className="order-success"><span>✓</span><h2>訂單已送出</h2><p>{lastOrder?.id}</p><strong>{statusLabels[lastOrder?.status || 'pending']}</strong><p>{lastOrder?.reason || (lastOrder?.status==='accepted'?(lastOrder.fulfillment==='delivery'?'門市已接單，請依約定安排收餐並備妥現金。':'請依約定時間到店取餐並付現。'):lastOrder?.status==='collected'?'感謝您的訂購。':'請等候門市確認；外送範圍由店家確認。')}</p><p>{lastOrder?.fulfillment==='delivery'?'外送／貨到付現':'到店自取／現金付款'} · 合計 NT${lastOrder?.total}</p><button onClick={()=>void copyOrder()}>複製訂單編號</button><button onClick={()=>{setCheckoutOpen(false);setOrderPlaced(false);}}>繼續點餐</button></div>}
+        </section>
+      </div>}
 
       {notice && <div className="toast">✓ {notice}</div>}
       <div className="buy-dock"><span><small>{itemCount ? `${itemCount} 件商品` : "今天想吃什麼？"}</small><strong>{itemCount ? `NT$${subtotal}` : "豬鱻生線上選購"}</strong></span><button onClick={() => itemCount ? setCartOpen(true) : document.getElementById("menu")?.scrollIntoView({ behavior: "smooth" })}>{itemCount ? "查看購物車" : "直接購買"}<b>{itemCount || "→"}</b></button></div>

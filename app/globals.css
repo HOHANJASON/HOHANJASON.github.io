@@ -108,3 +108,20 @@ footer { padding:54px 25px 70px; color:#d9c9c6; background:var(--wine-black); te
   .buy-dock { bottom:7px; }.buy-dock>span { max-width:45%; }.buy-dock strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 }
 @media (prefers-reduced-motion:reduce) { *,*::before,*::after { scroll-behavior:auto!important; transition:none!important; animation:none!important; } }
+:root { --order-error: #783d35; }
+.online-order-status { max-width:1200px; margin:12px auto; padding:0 20px; display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
+.online-order-status small, .order-error { font-size:11px; line-height:1.5; color:var(--order-error); }
+.online-order-status button { background:transparent; border:1px solid #d9d4cb; padding:8px 12px; font:inherit; cursor:pointer; }
+.meal-options { margin:14px 0; padding:12px; border:1px solid #d9d4cb; border-radius:4px; }
+.meal-options legend { font-weight:700; }
+.preference-row { display:flex; gap:6px; flex-wrap:wrap; margin:8px 0; align-items:center; }
+.preference-row small { width:100%; }
+.preference-row button { background:#fff; border:1px solid #d9d4cb; padding:6px 9px; border-radius:3px; font:inherit; font-size:13px; cursor:pointer; }
+.preference-row button[aria-pressed=true] { background:#324e42; color:white; }
+.pending-retry { padding:12px 0; }
+.pending-retry button, .order-success button { margin:8px; }
+.checkout-modal button:disabled { opacity:.5; cursor:wait; }
+.checkout-modal { max-height:90dvh; overflow-y:auto; }
+
+
+.order-policy {padding:10px 18px;text-align:center;background:#f3f4f5;color:#333;font-size:14px;border-bottom:1px solid #ddd;}
